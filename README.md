@@ -33,6 +33,12 @@ Open `ojos_parlante_micro/ojos_parlante_micro.ino` in Arduino IDE, select ESP32S
 
 Upload the sketch and open Serial Plotter at 115200 baud to see microphone levels. The OLED displays an animated face and a sound-level indicator.
 
+## Voice loopback (experimental)
+
+Open `voice_loopback/voice_loopback.ino` and use the Arduino Serial Monitor at 115200 baud. Send `r` to record five seconds of mono audio and automatically play it back, or `p` to replay the last recording. The sketch uses 160 KB of RAM for the recording and retains the original facial animation. Recordings stay in volatile memory and are not transmitted or saved to disk.
+
+Hardware validation of this new sketch is pending.
+
 ## Next steps
 
 - Record and play back short voice samples.
