@@ -4,6 +4,10 @@
 #include <ESP_I2S.h>
 #include <math.h>
 #include <esp_heap_caps.h>
+#include <atomic>
+#include <string.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
 
 // ==================== OLED ====================
 
@@ -35,7 +39,7 @@ int32_t muestrasMicro[512];
 unsigned long ultimoReporte = 0;
 unsigned long ultimaPantalla = 0;
 
-float nivelSonido = 0;
+std::atomic<float> nivelSonido{0.0f};
 
 // Voice loopback: mono PCM16, 16 kHz, up to five seconds.
 constexpr uint32_t SAMPLE_RATE = 16000;
@@ -49,6 +53,8 @@ int16_t* grabacion = nullptr;
 size_t muestrasGrabadas = 0;
 size_t posicionPlayback = 0;
 float gananciaPlayback = 1.0f;
+bool playbackSinGanancia = false;
+bool tareaAudioActiva = false;
 int32_t mediaGrabacion = 0;
 int16_t bufferPlayback[PLAY_CHUNK * 2];
 
@@ -71,9 +77,12 @@ void reproducirGrabacion() {
     if (v > pico) pico = v;
   }
 
-  gananciaPlayback = pico > 0
-    ? constrain(8000.0f / pico, 0.1f, 8.0f)
+  // Avoid amplifying weak background noise by up to 8x.
+  gananciaPlayback = (!playbackSinGanancia && pico > 0)
+    ? constrain(8000.0f / pico, 0.1f, 2.0f)
     : 1.0f;
+  Serial.printf("PCM16 pico=%ld, DC=%ld, ganancia=%.2f\n",
+                (long)pico, (long)mediaGrabacion, gananciaPlayback);
 
   posicionPlayback = 0;
   modoVoz = PLAYING;
@@ -87,8 +96,29 @@ void iniciarGrabacionVoz() {
   }
 
   muestrasGrabadas = 0;
+  playbackSinGanancia = false;
   modoVoz = RECORDING;
   Serial.println("GRABANDO 5 segundos. Habla ahora.");
+}
+
+// Known digital signal: no microphone or recording involved.
+void probarSalida() {
+  if (!audioListo) return;
+  constexpr size_t bloques = 48; // 768 ms at 16 kHz
+  Serial.println("Prueba de salida: tono limpio, luego silencio.");
+  for (size_t b = 0; b < bloques; ++b) {
+    for (size_t i = 0; i < PLAY_CHUNK; ++i) {
+      size_t n = b * PLAY_CHUNK + i;
+      int16_t v = b < 32 ? (int16_t)(3000.0f * sinf(2.0f * PI * 440.0f * n / SAMPLE_RATE)) : 0;
+      bufferPlayback[2 * i] = v;
+      bufferPlayback[2 * i + 1] = v;
+    }
+    if (audio.write((uint8_t*)bufferPlayback, sizeof(bufferPlayback)) != sizeof(bufferPlayback)) {
+      Serial.println("ERROR: prueba de salida I2S");
+      return;
+    }
+  }
+  Serial.println("Prueba de salida completa.");
 }
 
 void procesarComandos() {
@@ -97,7 +127,15 @@ void procesarComandos() {
     if (modoVoz != IDLE) continue;
 
     if (c == 'r' || c == 'R') iniciarGrabacionVoz();
-    if (c == 'p' || c == 'P') reproducirGrabacion();
+    if (c == 'p' || c == 'P') {
+      playbackSinGanancia = false;
+      reproducirGrabacion();
+    }
+    if (c == 'u' || c == 'U') {
+      playbackSinGanancia = true;
+      reproducirGrabacion();
+    }
+    if (c == 't' || c == 'T') probarSalida();
   }
 }
 
@@ -128,10 +166,13 @@ void procesarPlayback() {
   posicionPlayback += enviados / (2 * sizeof(int16_t));
 
   if (posicionPlayback >= muestrasGrabadas) {
-    int16_t silencio[512] = {0};
-    audio.write((uint8_t*)silencio, sizeof(silencio));
+    // Flush queued audio with silence so the final samples finish cleanly.
+    memset(bufferPlayback, 0, sizeof(bufferPlayback));
+    for (int i = 0; i < 12; ++i) {
+      if (audio.write((uint8_t*)bufferPlayback, sizeof(bufferPlayback)) != sizeof(bufferPlayback)) break;
+    }
     modoVoz = IDLE;
-    Serial.println("Listo. r = grabar, p = repetir.");
+    Serial.println("Listo. r=grabar, p=repetir, u=sin ganancia, t=tono.");
   }
 }
 
@@ -263,7 +304,7 @@ void leerMicrofono() {
 
   if (varianza < 0) varianza = 0;
 
-  nivelSonido = sqrt(varianza);
+  nivelSonido.store((float)sqrt(varianza), std::memory_order_relaxed);
 
   if (modoVoz == RECORDING && muestrasGrabadas >= RECORD_SAMPLES) {
     Serial.println("Grabacion completa.");
@@ -314,6 +355,22 @@ void animarRostro() {
   display.display();
 }
 
+// Run time-sensitive I2S processing independently of the OLED refresh.
+void servicioAudio() {
+  procesarComandos();
+  if (modoVoz == PLAYING) {
+    procesarPlayback();
+  } else if (microListo) {
+    leerMicrofono();
+  } else {
+    vTaskDelay(1);
+  }
+}
+
+void tareaAudio(void*) {
+  for (;;) servicioAudio();
+}
+
 // ==================== SETUP ====================
 
 void setup() {
@@ -360,22 +417,19 @@ void setup() {
   if (!grabacion) {
     Serial.println("ERROR: no hay 160000 bytes para grabar.");
   } else {
-    Serial.println("Listo. Envia r para grabar 5s, p para repetir.");
+    Serial.println("Listo. r=grabar 5s, p=repetir, u=sin ganancia, t=tono.");
   }
 
   delay(1000);
+  tareaAudioActiva = xTaskCreatePinnedToCore(tareaAudio, "sofia_audio", 6144,
+      nullptr, 2, nullptr, 0) == pdPASS;
+  if (!tareaAudioActiva) Serial.println("AVISO: audio y OLED comparten el loop.");
 }
 
 // ==================== LOOP ====================
 
 void loop() {
-  procesarComandos();
-
-  if (modoVoz == PLAYING) {
-    procesarPlayback();
-  } else {
-    leerMicrofono();
-  }
-
+  if (!tareaAudioActiva) servicioAudio();
   animarRostro();
+  if (tareaAudioActiva) delay(1);
 }
